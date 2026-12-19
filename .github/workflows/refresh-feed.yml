@@ -4,6 +4,8 @@ on:
   schedule:
     # 11:00 UTC is 5:00 AM CST / 6:00 AM CDT
     - cron: "0 11 * * *"
+    # 19:00 UTC is 1:00 PM CST / 2:00 PM CDT (second daily run for new arrivals and price changes)
+    - cron: "0 19 * * *"
   workflow_dispatch:
 
 permissions:
@@ -25,8 +27,23 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build feed
-        run: ./run.sh
+      - name: Build feed (up to 3 attempts)
+        run: |
+          # Retry transient website errors (e.g. HTTP 500 on Dec 12/16 and 404 on Dec 17, 2026).
+          for attempt in 1 2 3; do
+            echo "Build attempt $attempt of 3"
+            if ./run.sh; then
+              echo "Build succeeded on attempt $attempt"
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              delay=$((attempt * 60))
+              echo "Build attempt $attempt failed; retrying in ${delay}s"
+              sleep "$delay"
+            fi
+          done
+          echo "Build failed after 3 attempts"
+          exit 1
 
       - name: Validate feed and stage for Pages
         run: |
@@ -59,6 +76,20 @@ jobs:
           if missing_lt:
               sys.exit(f"Missing or invalid link_template on {len(missing_lt)} items: {', '.join(missing_lt[:5])}")
 
+          bad_body = [
+              (item.findtext(f"{{{ns}}}id") or "?", item.findtext(f"{{{ns}}}body_style") or "")
+              for item in items
+              if (item.findtext(f"{{{ns}}}body_style") or "") not in {
+                  "atv_sport", "atv_touring", "atv_utility", "atv_youth", "city_car", "compact_suv", "convertible", "coupe",
+                  "crossover", "full_size_van", "hatchback", "limousine", "minivan", "notchback", "sedan", "side_by_side",
+                  "station_wagon", "suv", "truck", "ute", "utv_recreational_utility", "utv_sport", "utv_utility", "utv_youth",
+                  "class_a_motorhome", "class_b_motorhome", "class_c_motorhome", "travel_trailer", "fifth_wheel",
+                  "pop_up_camper", "truck_camper",
+              }
+          ]
+          if bad_body:
+              print(f"::warning::{len(bad_body)} vehicles have a body_style outside Google's list: {bad_body[:5]}")
+
           docs = Path("docs")
           docs.mkdir(exist_ok=True)
           shutil.copyfile(xml_path, docs / "vehicle_feed.xml")
@@ -75,5 +106,11 @@ jobs:
             echo "No feed changes to publish"
           else
             git commit -m "Refresh vehicle feed ($(date -u +%Y-%m-%d))"
-            git push
+            for attempt in 1 2 3; do
+              if git push; then exit 0; fi
+              echo "Push attempt $attempt failed; rebasing on origin/main and retrying"
+              git pull --rebase origin main || true
+              sleep 15
+            done
+            exit 1
           fi
